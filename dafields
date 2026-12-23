@@ -1,0 +1,699 @@
+--!nocheck
+--[[
+    THE MINEFIELDS - CLEAN MINE ESP (NORMAL + HARD BOARDS)
+
+    Only logically PROVEN results are highlighted (no guessing):
+      RED   = proven active mine, with one small tag showing grid coordinate
+              (column letter + row, e.g. "A27") and adjacent mine clue "N=3"
+              once all 8 neighbours are proven, otherwise "N=?".
+      BLUE  = proven safe tile you haven't stepped on yet (faint highlight,
+              no tag). Already-revealed tiles are left alone to avoid clutter.
+
+    Solver: trivial + subset propagation, then exact backtracking search over
+    connected clue components. A tile is only marked when it has the SAME value
+    in every assignment consistent with all revealed clues (hard boards included).
+
+    Read-only: only calls GetGameInfo. Never fires any gameplay remote.
+    Toggle: draggable "MINE ESP: ON/OFF" button or M key
+    Unload: getgenv().MINEFIELD_ESP_V2.Stop()
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local GetGameInfo = game:GetService("ReplicatedStorage").Remotes:WaitForChild("GetGameInfo")
+
+-- Configuration
+local FILL_COLOR = Color3.fromRGB(255, 50, 50)
+local OUTLINE_COLOR = Color3.fromRGB(255, 255, 255)
+local FILL_TRANSPARENCY = 0.5
+local OUTLINE_TRANSPARENCY = 0
+local SAFE_FILL_COLOR = Color3.fromRGB(60, 170, 255)
+local SAFE_OUTLINE_COLOR = Color3.fromRGB(60, 170, 255)
+local SAFE_FILL_TRANSPARENCY = 0.78
+local SHOW_SAFE = true
+local SHOW_NUMBERS = true
+local REFRESH_INTERVAL = 0.4
+local TOGGLE_KEY = Enum.KeyCode.M
+
+-- Exact-search limits (keeps the loop fast on large boards)
+local SEARCH_MAX_VARS = 24
+local SEARCH_MAX_NODES = 150000
+local SEARCH_MAX_SOLUTIONS = 50000
+
+-- Kill every previous load of this script (including auto-re-executed ones)
+local state = getgenv().MINEFIELD_ESP_V2 or {}
+getgenv().MINEFIELD_ESP_V2 = state
+state._stops = state._stops or {}
+for _, fn in ipairs(state._stops) do pcall(fn) end
+table.clear(state._stops)
+state.Enabled = true
+state.LastError = nil
+
+local active = true
+local grid = {}
+local cols, rows = 0, 0
+local origin = Vector3.zero
+local tileSize = 11.75
+local lastError = nil
+local applied = {} -- model -> { key, kind, highlight, billboard, label }
+
+local function cleanup()
+    for _, rec in pairs(applied) do
+        if rec.highlight then rec.highlight:Destroy() end
+        if rec.billboard then rec.billboard:Destroy() end
+    end
+    table.clear(applied)
+    local container = gethui and gethui() or Players.LocalPlayer.PlayerGui
+    for _, obj in ipairs(container:GetChildren()) do
+        if obj:IsA("Highlight") and (obj.Name == "Highlight" or obj.Name == "MineESPHighlight" or obj.Name == "MineESPSafeHighlight") then
+            obj:Destroy()
+        end
+    end
+    -- Remove any stale highlights/tags left by older loads on respawn
+    if getinstances then
+        for _, obj in ipairs(getinstances()) do
+            if obj.Name == "MineESPHighlight" or obj.Name == "MineESPSafeHighlight" or obj.Name == "MineESPNumber" then
+                pcall(function() obj:Destroy() end)
+            end
+        end
+    end
+end
+
+local function stop()
+    active = false
+    state.Enabled = false
+    for _, fn in ipairs(state._stops) do pcall(fn) end
+    table.clear(state._stops)
+    cleanup()
+end
+state.Stop = stop
+cleanup()
+
+--// Grid data ----------------------------------------------------------------
+local function cellKey(x, z)
+    return x .. "," .. z
+end
+
+local function neighbors(x, z)
+    local out = {}
+    for dz = -1, 1 do
+        for dx = -1, 1 do
+            if dx ~= 0 or dz ~= 0 then
+                local nx, nz = x + dx, z + dz
+                if nx >= 0 and nx < cols and nz >= 0 and nz < rows then
+                    out[#out + 1] = cellKey(nx, nz)
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function refreshGrid()
+    local ok, info, c, r, org, stage = pcall(function()
+        return GetGameInfo:InvokeServer()
+    end)
+    if not ok or type(info) ~= "table" then
+        lastError = ok and "missing GetGameInfo payload" or tostring(c)
+        return false
+    end
+
+    -- Prefer the stage reported by the server; fall back to the fullest dictionary
+    local payload = info[stage]
+    if (not payload or type(payload) ~= "table" or not payload.mines_dictionary) then
+        local bestCount = -1
+        for _, v in pairs(info) do
+            if type(v) == "table" and type(v.mines_dictionary) == "table" then
+                local n = 0
+                for _ in pairs(v.mines_dictionary) do n += 1 end
+                if n > bestCount then bestCount, payload = n, v end
+            end
+        end
+    end
+    if not payload or type(payload) ~= "table" or not payload.mines_dictionary then
+        lastError = "missing mines_dictionary in GetGameInfo payload"
+        return false
+    end
+    lastError = nil
+    cols, rows, origin = tonumber(c) or 30, tonumber(r) or 16, org or Vector3.zero
+
+    local newGrid, samples = {}, {}
+    for k, entry in pairs(payload.mines_dictionary) do
+        local m = entry and entry.mine
+        if m then
+            local x, z = tonumber(entry.x), tonumber(entry.z)
+            if not x or not z then
+                local sx, sz = string.match(k, "^(%d+),(%d+)$")
+                x, z = tonumber(sx), tonumber(sz)
+            end
+            if x and z then
+                local attrs = m:GetAttributes()
+                local cf = attrs.HumanoidCF
+                local cell = {
+                    key = cellKey(x, z),
+                    x = x,
+                    z = z,
+                    mine = m,
+                    status = "unknown", -- "safe" | "mine" | "unknown"
+                    clue = nil,
+                    revealed = false,
+                    pos = type(cf) == "userdata" and cf.Position or nil,
+                }
+                if attrs.EXPLODED == true then
+                    cell.status = "mine"
+                elseif attrs.Pressed == true and attrs.NearbyDisplay ~= nil then
+                    cell.status = "safe"
+                    cell.revealed = true
+                    cell.clue = tonumber(attrs.NearbyDisplay)
+                end
+                newGrid[cell.key] = cell
+                if cell.pos then
+                    samples[#samples + 1] = {
+                        x = x, z = z, px = cell.pos.X, pz = cell.pos.Z,
+                        xo = tonumber(attrs.x_offset) or 0,
+                        zo = tonumber(attrs.z_offset) or 0,
+                    }
+                end
+            end
+        end
+    end
+
+    if #samples > 10 then
+        local function median(t)
+            if #t == 0 then return nil end
+            table.sort(t)
+            return t[math.ceil(#t / 2)]
+        end
+        local dxList, dzList = {}, {}
+        for i = 1, #samples do
+            local a = samples[i]
+            for j = i + 1, #samples do
+                local b = samples[j]
+                if a.z == b.z and a.x ~= b.x then
+                    local d = ((a.px - a.xo) - (b.px - b.xo)) / (a.x - b.x)
+                    if d > 1 and d < 100 then dxList[#dxList + 1] = d end
+                elseif a.x == b.x and a.z ~= b.z then
+                    local d = ((a.pz - a.zo) - (b.pz - b.zo)) / (a.z - b.z)
+                    if d > 1 and d < 100 then dzList[#dzList + 1] = d end
+                end
+            end
+        end
+        local dx, dz = median(dxList), median(dzList)
+        if dx and dz then tileSize = (dx + dz) * 0.5
+        elseif dx then tileSize = dx
+        elseif dz then tileSize = dz end
+    end
+
+    grid = newGrid
+    return true
+end
+
+local function worldPosition(cell)
+    if cell.pos then return cell.pos end
+    return origin + Vector3.new((cell.x + 0.5) * tileSize, 2.5, (cell.z + 0.5) * tileSize)
+end
+
+--// Sound constraint solver: propagation + exact search (no guesses) ----------
+local function countNeighbors(cell, status)
+    local n = 0
+    for _, k in ipairs(neighbors(cell.x, cell.z)) do
+        local nb = grid[k]
+        if nb and nb.status == status then n = n + 1 end
+    end
+    return n
+end
+
+local function buildConstraints()
+    local list = {}
+    for _, cell in pairs(grid) do
+        if cell.revealed and cell.status == "safe" and cell.clue ~= nil then
+            local unknown = {}
+            local needed = cell.clue - countNeighbors(cell, "mine")
+            for _, k in ipairs(neighbors(cell.x, cell.z)) do
+                local nb = grid[k]
+                if nb and nb.status == "unknown" then unknown[#unknown + 1] = k end
+            end
+            if needed < 0 or needed > #unknown then return nil, cell.key end
+            if #unknown > 0 then
+                table.sort(unknown)
+                list[#list + 1] = { unknown = unknown, mines = needed }
+            end
+        end
+    end
+    return list
+end
+
+local function solve()
+    for _, cell in pairs(grid) do
+        if not cell.revealed and cell.status ~= "mine" then
+            cell.status = "unknown"
+            cell.clue = nil
+        end
+    end
+
+    local function mark(keys, status)
+        local changed = false
+        for _, k in ipairs(keys) do
+            local c = grid[k]
+            if c and c.status == "unknown" then
+                c.status = status
+                changed = true
+            end
+        end
+        return changed
+    end
+
+    -- Pass 1: trivial + subset propagation (fast, handles most boards)
+    local function propagate(constraints)
+        local changed = false
+        for _ = 1, 128 do
+            local stepChanged = false
+            for _, con in ipairs(constraints) do
+                local u = con.unknown
+                if con.mines == 0 then
+                    stepChanged = mark(u, "safe") or stepChanged
+                elseif con.mines == #u then
+                    stepChanged = mark(u, "mine") or stepChanged
+                end
+            end
+            local badKey
+            constraints, badKey = buildConstraints()
+            if not constraints then return nil, badKey, changed end
+            for i = 1, #constraints do
+                local big = constraints[i] -- larger unknown set
+                for j = 1, #constraints do
+                    if i ~= j and #big.unknown > #constraints[j].unknown then
+                        local small = constraints[j] -- candidate subset
+                        local setBig, setSmall = {}, {}
+                        for _, k in ipairs(big.unknown) do setBig[k] = true end
+                        for _, k in ipairs(small.unknown) do setSmall[k] = true end
+                        local subset = true
+                        for _, k in ipairs(small.unknown) do
+                            if not setBig[k] then subset = false break end
+                        end
+                        if subset then
+                            local diff, mines = {}, big.mines - small.mines
+                            for _, k in ipairs(big.unknown) do
+                                if not setSmall[k] then diff[#diff + 1] = k end
+                            end
+                            if mines == 0 then
+                                stepChanged = mark(diff, "safe") or stepChanged
+                            elseif mines == #diff and #diff > 0 then
+                                stepChanged = mark(diff, "mine") or stepChanged
+                            end
+                        end
+                    end
+                end
+            end
+            changed = changed or stepChanged
+            if not stepChanged then break end
+            local bad2
+            constraints, bad2 = buildConstraints()
+            if not constraints then return nil, bad2, changed end
+        end
+        return constraints, nil, changed
+    end
+
+    -- Pass 2: exact backtracking per connected clue component.
+    -- A cell is proven only if EVERY valid assignment agrees on its value.
+    local function exactSearch(constraints)
+        local conByVar = {}
+        for ci, con in ipairs(constraints) do
+            for _, k in ipairs(con.unknown) do
+                local list = conByVar[k]
+                if not list then list = {}; conByVar[k] = list end
+                list[#list + 1] = ci
+            end
+        end
+
+        local visited, changed, nodes = {}, false, 0
+        for startVar in pairs(conByVar) do
+            if not visited[startVar] then
+                local vars, queue, conSet = {}, { startVar }, {}
+                visited[startVar] = true
+                while #queue > 0 do
+                    local v = table.remove(queue)
+                    vars[#vars + 1] = v
+                    for _, ci in ipairs(conByVar[v]) do
+                        if not conSet[ci] then
+                            conSet[ci] = true
+                            for _, nb in ipairs(constraints[ci].unknown) do
+                                if not visited[nb] then
+                                    visited[nb] = true
+                                    queue[#queue + 1] = nb
+                                end
+                            end
+                        end
+                    end
+                end
+
+                if #vars <= SEARCH_MAX_VARS then
+                    table.sort(vars)
+                    local varIndex = {}
+                    for idx, k in ipairs(vars) do varIndex[k] = idx end
+                    local conList, touched = {}, {}
+                    for ci in pairs(conSet) do
+                        local con = constraints[ci]
+                        local idxs = {}
+                        for _, k in ipairs(con.unknown) do idxs[#idxs + 1] = varIndex[k] end
+                        local c = { need = con.mines, left = #idxs, idxs = idxs }
+                        conList[#conList + 1] = c
+                        for _, vi in ipairs(idxs) do
+                            touched[vi] = touched[vi] or {}
+                            touched[vi][#touched[vi] + 1] = #conList
+                        end
+                    end
+                    local order = {}
+                    for vi = 1, #vars do order[#order + 1] = vi end
+                    table.sort(order, function(a, b)
+                        local da = touched[a] and #touched[a] or 0
+                        local db = touched[b] and #touched[b] or 0
+                        if da ~= db then return da > db end
+                        return a < b
+                    end)
+
+                    local need, left, assign = {}, {}, {}
+                    for ci, c in ipairs(conList) do need[ci], left[ci] = c.need, c.left end
+                    for vi = 1, #vars do assign[vi] = 0 end
+                    local seenMine, seenSafe = {}, {}
+                    local solutionCount, aborted, inconsistent = 0, false, false
+
+                    local function dfs(pos)
+                        nodes += 1
+                        if nodes > SEARCH_MAX_NODES then aborted = true; return end
+                        if pos > #vars then
+                            solutionCount += 1
+                            if solutionCount > SEARCH_MAX_SOLUTIONS then aborted = true; return end
+                            for vi = 1, #vars do
+                                if assign[vi] == 1 then seenMine[vi] = true else seenSafe[vi] = true end
+                            end
+                            return
+                        end
+                        local vi = order[pos]
+                        local cs = touched[vi] or {}
+                        for _, val in ipairs({ 1, 2 }) do -- 1 = mine, 2 = safe
+                            local undo, ok = {}, true
+                            for _, ci in ipairs(cs) do
+                                undo[#undo + 1] = { ci, need[ci], left[ci] }
+                                if val == 1 then need[ci] -= 1 end
+                                left[ci] -= 1
+                                if need[ci] < 0 or need[ci] > left[ci] then
+                                    ok = false
+                                    break
+                                end
+                            end
+                            if ok then
+                                assign[vi] = val
+                                dfs(pos + 1)
+                                if aborted then
+                                    for u = #undo, 1, -1 do
+                                        local e = undo[u]
+                                        need[e[1]], left[e[1]] = e[2], e[3]
+                                    end
+                                    return
+                                end
+                            end
+                            for u = #undo, 1, -1 do
+                                local e = undo[u]
+                                need[e[1]], left[e[1]] = e[2], e[3]
+                            end
+                            assign[vi] = 0
+                        end
+                    end
+
+                    dfs(1)
+                    if aborted then
+                        
+                    elseif solutionCount == 0 then
+                        inconsistent = true
+                        return false, vars[1], true
+                    else
+                        for vi, k in ipairs(vars) do
+                            if not seenMine[vi] then changed = mark({ k }, "safe") or changed end
+                            if not seenSafe[vi] then changed = mark({ k }, "mine") or changed end
+                        end
+                    end
+                end
+            end
+        end
+        return changed, nil, false
+    end
+
+    local constraints, badKey = buildConstraints()
+    if not constraints then
+        lastError = "inconsistent clue at " .. tostring(badKey) .. " (solver paused)"
+        return false
+    end
+
+    for _ = 1, 8 do
+        constraints, badKey, _ = propagate(constraints)
+        if not constraints then
+            lastError = "inconsistent clue at " .. tostring(badKey) .. " (solver paused)"
+            return false
+        end
+        local searchChanged, searchBad, inconsistent = exactSearch(constraints)
+        if inconsistent then
+            lastError = "inconsistent clue at " .. tostring(searchBad) .. " (solver paused)"
+            return false
+        end
+        if not searchChanged then break end
+    end
+
+    for _, cell in pairs(grid) do
+        if not cell.revealed then
+            local unknownNbs = 0
+            for _, k in ipairs(neighbors(cell.x, cell.z)) do
+                local nb = grid[k]
+                if not nb or nb.status == "unknown" then unknownNbs += 1 end
+            end
+            if unknownNbs == 0 then
+                cell.clue = countNeighbors(cell, "mine")
+            end
+        end
+    end
+    return true
+end
+
+--// Highlight + compact number tag (parented to the mine model) ---------------
+local letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+local function colLabel(n)
+    if n >= 1 and n <= 26 then return letters:sub(n, n) end
+    if n >= 27 and n <= 702 then
+        local hi = math.floor((n - 1) / 26)
+        return letters:sub(hi, hi) .. letters:sub(((n - 1) % 26) + 1, ((n - 1) % 26) + 1)
+    end
+    return tostring(n)
+end
+
+local function labelText(cell)
+    return ("%s%s\nN=%s"):format(
+        colLabel(cell.x + 1), cell.z + 1,
+        cell.clue ~= nil and tostring(cell.clue) or "?"
+    )
+end
+
+local function syncHighlights()
+    local wanted = {}
+    if state.Enabled then
+        for _, cell in pairs(grid) do
+            -- Revealed tiles are already visibly safe; only highlight unrevealed proven-safe tiles.
+            if cell.mine and cell.mine.Parent and (cell.status == "mine" or (SHOW_SAFE and cell.status == "safe" and not cell.revealed)) then
+                wanted[cell.mine] = cell
+            end
+        end
+    end
+
+    for model, rec in pairs(applied) do
+        local cell = wanted[model]
+        if not cell or rec.key ~= cell.key or rec.kind ~= cell.status then
+            if rec.highlight then rec.highlight:Destroy() end
+            if rec.billboard then rec.billboard:Destroy() end
+            applied[model] = nil
+        elseif rec.label then
+            local text = labelText(cell)
+            if rec.label.Text ~= text then rec.label.Text = text end
+        end
+    end
+
+    for model, cell in pairs(wanted) do
+        if not applied[model] then
+            local isMine = cell.status == "mine"
+            local highlight = Instance.new("Highlight")
+            highlight.Name = isMine and "MineESPHighlight" or "MineESPSafeHighlight"
+            highlight.Adornee = model
+            highlight.FillColor = isMine and FILL_COLOR or SAFE_FILL_COLOR
+            highlight.OutlineColor = isMine and OUTLINE_COLOR or SAFE_OUTLINE_COLOR
+            highlight.FillTransparency = isMine and FILL_TRANSPARENCY or SAFE_FILL_TRANSPARENCY
+            highlight.OutlineTransparency = OUTLINE_TRANSPARENCY
+            highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            highlight.Parent = model
+
+            local billboard, label
+            if isMine and SHOW_NUMBERS then
+                local part = model:FindFirstChild("Hitbox") or model:FindFirstChild("Button")
+                if part and part:IsA("BasePart") then
+                    billboard = Instance.new("BillboardGui")
+                    billboard.Name = "MineESPNumber"
+                    billboard.Adornee = part
+                    billboard.AlwaysOnTop = true
+                    billboard.Size = UDim2.fromOffset(80, 32)
+                    billboard.StudsOffset = Vector3.new(0, 3.5, 0)
+                    billboard.MaxDistance = 150
+                    billboard.ResetOnSpawn = false
+
+                    label = Instance.new("TextLabel")
+                    label.Size = UDim2.fromScale(1, 1)
+                    label.BackgroundTransparency = 1
+                    label.Text = labelText(cell)
+                    label.TextColor3 = Color3.fromRGB(255, 255, 255)
+                    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+                    label.TextStrokeTransparency = 0.1
+                    label.TextSize = 11
+                    label.Font = Enum.Font.GothamBold
+                    label.Parent = billboard
+                    billboard.Parent = part
+                end
+            end
+            applied[model] = { key = cell.key, kind = cell.status, highlight = highlight, billboard = billboard, label = label }
+        end
+    end
+end
+
+--// Toggle UI & single loop ---------------------------------------------------
+local ui, button = nil, nil
+local uiConns = {}
+
+local function refreshButton()
+    if button then
+        button.Text = state.Enabled and "MINE ESP: ON" or "MINE ESP: OFF"
+        button.TextColor3 = state.Enabled
+            and Color3.fromRGB(255, 90, 90)
+            or Color3.fromRGB(170, 170, 180)
+    end
+end
+
+local function setEnabled(value)
+    state.Enabled = value and true or false
+    if not state.Enabled then cleanup() end
+    refreshButton()
+end
+state.Toggle = setEnabled
+
+local function destroyUI()
+    for _, c in ipairs(uiConns) do pcall(function() c:Disconnect() end) end
+    table.clear(uiConns)
+    if ui then ui:Destroy() ui = nil end
+    button = nil
+end
+
+local function createUI()
+    destroyUI()
+    local container = gethui and gethui() or Players.LocalPlayer.PlayerGui
+    local stale = container:FindFirstChild("MinefieldsESP_UI")
+    if stale then stale:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "MinefieldsESP_UI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 100
+    gui.Parent = container
+
+    local btn = Instance.new("TextButton")
+    btn.Name = "ESPToggle"
+    btn.Size = UDim2.fromOffset(140, 30)
+    btn.Position = UDim2.fromOffset(14, 80)
+    btn.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    btn.BackgroundTransparency = 0.2
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = btn
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(90, 90, 100)
+    stroke.Thickness = 1
+    stroke.Transparency = 0.4
+    stroke.Parent = btn
+
+    ui, button = gui, btn
+    refreshButton()
+
+    local dragging, moved, dragStart, posStart = false, false, nil, nil
+    table.insert(uiConns, btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved = true, false
+            dragStart, posStart = input.Position, btn.Position
+        end
+    end))
+    table.insert(uiConns, UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            if delta.Magnitude > 4 then moved = true end
+            if moved then
+                btn.Position = UDim2.new(
+                    posStart.X.Scale, posStart.X.Offset + delta.X,
+                    posStart.Y.Scale, posStart.Y.Offset + delta.Y
+                )
+            end
+        end
+    end))
+    table.insert(uiConns, UserInputService.InputEnded:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            if not moved then setEnabled(not state.Enabled) end
+        end
+    end))
+end
+
+createUI()
+
+local conn = UserInputService.InputBegan:Connect(function(input, processed)
+    if not processed and input.KeyCode == TOGGLE_KEY then
+        setEnabled(not state.Enabled)
+    end
+end)
+
+table.insert(state._stops, function()
+    active = false
+    conn:Disconnect()
+    destroyUI()
+    cleanup()
+end)
+
+task.spawn(function()
+    while active do
+        local okLoop, err = pcall(function()
+            if state.Enabled then
+                if refreshGrid() then
+                    local solved = solve()
+                    syncHighlights()
+                    local mines, safe, clues, unknowns = 0, 0, 0, 0
+                    for _, cell in pairs(grid) do
+                        if cell.status == "mine" then mines += 1
+                        elseif cell.status == "safe" then safe += 1
+                        else unknowns += 1 end
+                        if cell.clue ~= nil then clues += 1 end
+                    end
+                    state.Stats = {
+                        provenMines = mines, provenSafe = safe, unknown = unknowns,
+                        activeHighlights = (function() local n = 0; for _ in pairs(applied) do n += 1 end; return n end)(),
+                        solved = solved, lastError = lastError,
+                    }
+                end
+            end
+        end)
+        if okLoop then
+            state.LastError = nil
+        else
+            state.LastError = tostring(err)
+        end
+        task.wait(REFRESH_INTERVAL)
+    end
+end)
+
+print("[Minefields ESP] Loaded (normal + hard solver). Toggle: M | Stop()")
